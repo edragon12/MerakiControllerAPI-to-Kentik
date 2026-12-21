@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import socket
 import sys
 import time
 from dataclasses import dataclass, field, replace
@@ -178,6 +179,48 @@ def latest_history(value: Any) -> dict[str, Any]:
 
 def poll_timestamp_ns(timestamp_ns: int | None = None) -> int:
     return timestamp_ns if timestamp_ns is not None else int(time.time() * 1_000_000_000)
+
+
+def sanitize_organization_id(org_id: Any, default: str = "mock-org") -> str:
+    """Return a comma-free organization tag value for collector health lines."""
+    text = normalize_tag_value(org_id, default).replace(",", "")
+    return text if text else default
+
+
+def collector_host_tag() -> str:
+    """Return the local hostname, normalized for use as an Influx tag value."""
+    try:
+        hostname = socket.gethostname()
+    except OSError:
+        hostname = ""
+    return normalize_tag_value(hostname)
+
+
+def build_collector_health_line(
+    org_id: str,
+    last_poll_epoch: int,
+    poll_duration_ms: int,
+    metric_lines_sent: int,
+    timestamp_ns: int,
+    collector_host: str | None = None,
+) -> str:
+    """Build one meraki_collector_health line for a completed poll cycle."""
+    return line(
+        "meraki_collector_health",
+        {
+            "organization_id": sanitize_organization_id(org_id),
+            "collector_host": normalize_tag_value(
+                collector_host if collector_host is not None else collector_host_tag()
+            ),
+        },
+        {
+            "last_poll_epoch": int(last_poll_epoch),
+            "poll_duration_ms": int(poll_duration_ms),
+            "metric_lines_sent": int(metric_lines_sent),
+            "poll_success": 1,
+        },
+        timestamp_ns,
+    )
 
 
 def line(measurement: str, tags: dict[str, Any], fields: dict[str, Any], timestamp_ns: int | None = None) -> str:
@@ -481,8 +524,13 @@ def build_metrics(
     timestamp_ns: int | None = None,
     last_connected_round_seconds: int = 3600,
     max_wireless_access_points: int = 100,
+    last_poll_epoch: int | None = None,
 ) -> list[str]:
     timestamp_ns = poll_timestamp_ns(timestamp_ns)
+    if last_poll_epoch is None:
+        last_poll_epoch = int(timestamp_ns // 1_000_000_000)
+    else:
+        last_poll_epoch = int(last_poll_epoch)
     devices = {d.get("serial", ""): d for d in payloads.get("devices", [])}
     result: list[str] = []
 
@@ -492,6 +540,7 @@ def build_metrics(
         result.append(line("meraki_device_status", _device_tags(device, org_id, status.get("serial")), {
             "online": state == "online",
             "status_code": {"offline": 0, "online": 1, "alerting": 2, "dormant": -1}.get(state, -2),
+            "last_poll_epoch": last_poll_epoch,
         }, timestamp_ns))
 
     for item in payloads.get("uplink_quality", []):
@@ -809,30 +858,45 @@ def fetch_org_payloads(config: Config) -> dict[str, Any]:
 
 
 def collect_once(config: Config, mode: str, dry_run: bool = False) -> list[str]:
+    poll_started = time.monotonic()
     timestamp_ns = poll_timestamp_ns()
-    metrics: list[str] = []
+    org_payloads: list[tuple[str, dict[str, Any]]] = []
     if mode == "mock":
-        metrics = build_metrics(
-            mock_payloads(),
-            config.org_id,
-            timestamp_ns,
-            last_connected_round_seconds=config.last_connected_round_seconds,
-            max_wireless_access_points=config.max_wireless_access_points,
-        )
+        org_payloads.append((config.org_id, mock_payloads()))
     else:
         org_ids = list(config.org_ids) or ([config.org_id] if config.org_id else [])
         if not org_ids:
             raise CollectorError("MERAKI_API_KEY and MERAKI_ORG_ID or MERAKI_ORG_IDS are required in real mode; create .env from .env.example")
         for org_id in org_ids:
             org_config = replace(config, org_id=org_id, org_ids=[org_id])
-            payloads = fetch_org_payloads(org_config)
-            metrics.extend(build_metrics(
-                payloads,
-                org_id,
-                timestamp_ns,
-                last_connected_round_seconds=config.last_connected_round_seconds,
-                max_wireless_access_points=config.max_wireless_access_points,
-            ))
+            org_payloads.append((org_id, fetch_org_payloads(org_config)))
+
+    last_poll_epoch = int(time.time())
+    metrics: list[str] = []
+    for org_id, payloads in org_payloads:
+        metrics.extend(build_metrics(
+            payloads,
+            org_id,
+            timestamp_ns,
+            last_connected_round_seconds=config.last_connected_round_seconds,
+            max_wireless_access_points=config.max_wireless_access_points,
+            last_poll_epoch=last_poll_epoch,
+        ))
+
+    health_org_ids = [org_id for org_id, _ in org_payloads]
+    metric_lines_sent = len(metrics) + len(health_org_ids)
+    poll_duration_ms = max(0, int((time.monotonic() - poll_started) * 1000))
+    collector_host = collector_host_tag()
+    for org_id in health_org_ids:
+        metrics.append(build_collector_health_line(
+            org_id,
+            last_poll_epoch,
+            poll_duration_ms,
+            metric_lines_sent,
+            timestamp_ns,
+            collector_host=collector_host,
+        ))
+
     body = "\n".join(metrics) + "\n"
     if dry_run or mode == "mock":
         print(body, end="")
