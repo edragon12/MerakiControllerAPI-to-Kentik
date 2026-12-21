@@ -9,6 +9,7 @@ from collector import (
     CollectorError,
     as_float,
     as_int,
+    build_collector_health_line,
     build_metrics,
     collect_once,
     escape_tag,
@@ -23,6 +24,7 @@ from collector import (
     mock_payloads,
     normalize_tag_value,
     parse_last_seen,
+    sanitize_organization_id,
     send_to_kentik,
 )
 
@@ -427,6 +429,135 @@ class CollectorTests(unittest.TestCase):
         self.assertTrue(any("organization_id=org-123" in row for row in metrics))
         self.assertTrue(any("organization_id=org-456" in row for row in metrics))
         self.assertTrue(any(row.startswith("meraki_wireless_ap,") for row in metrics))
+
+    def test_device_status_includes_last_poll_epoch(self):
+        poll_ts = 1700000000000000000
+        metrics = build_metrics(mock_payloads(), "org-123", poll_ts)
+        status_rows = [row for row in metrics if row.startswith("meraki_device_status,")]
+        self.assertEqual(len(status_rows), 2)
+        for row in status_rows:
+            self.assertIn("last_poll_epoch=1700000000i", row)
+            self.assertTrue(row.endswith(f" {poll_ts}"))
+
+        metrics = build_metrics(mock_payloads(), "org-123", poll_ts, last_poll_epoch=1700000123)
+        status = next(row for row in metrics if row.startswith("meraki_device_status,"))
+        self.assertIn("last_poll_epoch=1700000123i", status)
+
+    def test_sanitize_organization_id_is_comma_free(self):
+        self.assertEqual(sanitize_organization_id("org-123"), "org-123")
+        self.assertEqual(sanitize_organization_id("org,123"), "org123")
+        self.assertEqual(sanitize_organization_id(""), "mock-org")
+        self.assertEqual(sanitize_organization_id(None), "mock-org")
+        self.assertEqual(sanitize_organization_id(",,,"), "mock-org")
+
+    def test_collector_health_line_protocol(self):
+        poll_ts = 1700000000000000000
+        health = build_collector_health_line(
+            "org,123",
+            last_poll_epoch=1700000123,
+            poll_duration_ms=42,
+            metric_lines_sent=9,
+            timestamp_ns=poll_ts,
+            collector_host="collector host,1",
+        )
+        self.assertTrue(health.startswith("meraki_collector_health,"))
+        self.assertIn("organization_id=org123", health)
+        self.assertNotIn("organization_id=org,123", health)
+        self.assertIn("collector_host=collector\\ host\\,1", health)
+        self.assertIn("last_poll_epoch=1700000123i", health)
+        self.assertIn("poll_duration_ms=42i", health)
+        self.assertIn("metric_lines_sent=9i", health)
+        self.assertIn("poll_success=1i", health)
+        self.assertTrue(health.endswith(f" {poll_ts}"))
+
+    def test_collect_once_emits_collector_health_and_last_poll_epoch(self):
+        config = load_config({"MERAKI_ORG_ID": "org-123"})
+        with redirect_stdout(io.StringIO()):
+            metrics = collect_once(config, "mock", dry_run=True)
+
+        health_rows = [row for row in metrics if row.startswith("meraki_collector_health,")]
+        self.assertEqual(len(health_rows), 1)
+        health = health_rows[0]
+        self.assertIn("organization_id=org-123", health)
+        self.assertIn("collector_host=", health)
+        self.assertNotIn("collector_host=,", health)
+        self.assertIn("poll_success=1i", health)
+        self.assertIn(f"metric_lines_sent={len(metrics)}i", health)
+        self.assertRegex(health, r"last_poll_epoch=\d+i")
+        self.assertRegex(health, r"poll_duration_ms=\d+i")
+
+        poll_ts = health.rsplit(" ", 1)[1]
+        self.assertTrue(poll_ts.isdigit())
+        self.assertGreaterEqual(len(poll_ts), 19)
+        last_poll_epoch = next(
+            part.split("=", 1)[1]
+            for part in health.split()[1].split(",")
+            if part.startswith("last_poll_epoch=")
+        )
+        duration = next(
+            part.split("=", 1)[1]
+            for part in health.split()[1].split(",")
+            if part.startswith("poll_duration_ms=")
+        )
+        self.assertTrue(last_poll_epoch.endswith("i"))
+        self.assertTrue(duration.endswith("i"))
+        self.assertGreaterEqual(int(duration[:-1]), 0)
+
+        status_rows = [row for row in metrics if row.startswith("meraki_device_status,")]
+        self.assertTrue(status_rows)
+        for row in status_rows:
+            self.assertIn(f"last_poll_epoch={last_poll_epoch}", row)
+            self.assertTrue(row.endswith(f" {poll_ts}"))
+        self.assertTrue(health.endswith(f" {poll_ts}"))
+
+    def test_collect_once_emits_one_health_line_per_org_with_comma_free_ids(self):
+        config = load_config({
+            "MERAKI_API_KEY": "key",
+            "MERAKI_ORG_IDS": "org-123,org-456",
+            "MAX_WIRELESS_ACCESS_POINTS": "1",
+            "MAX_WIRELESS_CLIENTS": "0",
+        })
+
+        def fake_fetch(cfg, path, query=None, getter=None, **kwargs):
+            if path.endswith("/devices") and "/wireless/" not in path:
+                return [{
+                    "serial": "Q2XX-TEST-002", "name": "mr-test-01", "model": "MR46",
+                    "networkId": "N_123456", "productType": "wireless",
+                    "mac": "aa:bb:cc:dd:ee:02", "lanIp": "192.0.2.20",
+                }]
+            if path.endswith("/devices/statuses"):
+                return [{"serial": "Q2XX-TEST-002", "status": "online", "lanIp": "192.0.2.20"}]
+            if path.endswith("/wireless/ssids/statuses/byDevice"):
+                return {"items": []}
+            return []
+
+        import collector as collector_module
+        original = collector_module.fetch_meraki
+        collector_module.fetch_meraki = fake_fetch
+        try:
+            with redirect_stdout(io.StringIO()):
+                metrics = collect_once(config, "real", dry_run=True)
+        finally:
+            collector_module.fetch_meraki = original
+
+        health_rows = [row for row in metrics if row.startswith("meraki_collector_health,")]
+        self.assertEqual(len(health_rows), 2)
+        health_orgs = set()
+        for row in health_rows:
+            self.assertIn(f"metric_lines_sent={len(metrics)}i", row)
+            self.assertIn("poll_success=1i", row)
+            org_tag = next(
+                part.split("=", 1)[1]
+                for part in row.split()[0].split(",")
+                if part.startswith("organization_id=")
+            )
+            self.assertNotIn(",", org_tag)
+            health_orgs.add(org_tag)
+        self.assertEqual(health_orgs, {"org-123", "org-456"})
+        status_rows = [row for row in metrics if row.startswith("meraki_device_status,")]
+        self.assertEqual(len(status_rows), 2)
+        for row in status_rows:
+            self.assertRegex(row, r"last_poll_epoch=\d+i")
 
 
 if __name__ == "__main__":
