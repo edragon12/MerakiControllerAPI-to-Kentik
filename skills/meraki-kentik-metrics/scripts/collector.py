@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
@@ -26,6 +26,7 @@ class Config:
     meraki_base_url: str = "https://api.meraki.com/api/v1"
     meraki_api_key: str = ""
     org_id: str = ""
+    org_ids: list[str] = field(default_factory=list)
     kentik_ingest_url: str = ""
     kentik_email: str = ""
     kentik_api_token: str = ""
@@ -59,14 +60,33 @@ def load_dotenv_file(path: str = ".env") -> None:
                 os.environ[key] = value
 
 
+def parse_org_ids(env: dict[str, str]) -> list[str]:
+    """Return organization IDs from MERAKI_ORG_IDS or the single MERAKI_ORG_ID."""
+    raw_ids = str(env.get("MERAKI_ORG_IDS", "") or "").strip()
+    if raw_ids:
+        seen: set[str] = set()
+        org_ids: list[str] = []
+        for part in raw_ids.split(","):
+            org_id = part.strip()
+            if org_id and org_id not in seen:
+                seen.add(org_id)
+                org_ids.append(org_id)
+        if org_ids:
+            return org_ids
+    single = str(env.get("MERAKI_ORG_ID", "") or "").strip()
+    return [single] if single else []
+
+
 def load_config(env: dict[str, str] | None = None) -> Config:
     if env is None:
         load_dotenv_file()
         env = os.environ
+    org_ids = parse_org_ids(env)
     return Config(
         meraki_base_url=env.get("MERAKI_BASE_URL", "https://api.meraki.com/api/v1").rstrip("/"),
         meraki_api_key=env.get("MERAKI_API_KEY", ""),
-        org_id=env.get("MERAKI_ORG_ID", ""),
+        org_id=org_ids[0] if org_ids else "",
+        org_ids=org_ids,
         kentik_ingest_url=env.get("KENTIK_INGEST_URL", ""),
         kentik_email=env.get("KENTIK_EMAIL", ""),
         kentik_api_token=env.get("KENTIK_API_TOKEN", ""),
@@ -79,6 +99,14 @@ def load_config(env: dict[str, str] | None = None) -> Config:
         max_pages=max(1, int(env.get("MERAKI_MAX_PAGES", "100"))),
         last_connected_round_seconds=max(0, int(env.get("LAST_CONNECTED_ROUND_SECONDS", "3600"))),
     )
+
+
+def normalize_tag_value(value: Any, default: str = "unknown") -> str:
+    """Return a non-empty tag value; empty, missing, and None become the default."""
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if text else default
 
 
 def escape_tag(value: Any) -> str:
@@ -101,10 +129,63 @@ def field_value(value: Any) -> str:
     raise ValueError(f"Unsupported field value: {value!r}")
 
 
+def as_float(value: Any, default: float = 0.0) -> float:
+    """Coerce Meraki numeric fields, treating None/blank/invalid values as the default."""
+    if value is None or value == "":
+        return default
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def as_int(value: Any, default: int = 0) -> int:
+    """Coerce Meraki integer fields, treating None/blank/invalid values as the default."""
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        try:
+            return int(float(value))
+        except (TypeError, ValueError):
+            return default
+
+
+HISTORY_META_KEYS = {"startTs", "endTs", "ts", "startTime", "endTime"}
+
+
+def history_sample_has_values(sample: Any) -> bool:
+    """True when a history row is a dict with at least one non-None metric value."""
+    if not isinstance(sample, dict):
+        return False
+    metric_items = [(key, value) for key, value in sample.items() if key not in HISTORY_META_KEYS]
+    if not metric_items:
+        return True
+    return any(value is not None for _, value in metric_items)
+
+
+def latest_history(value: Any) -> dict[str, Any]:
+    """Return the most recent complete history sample, walking backward past null trailing intervals."""
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, list):
+        for sample in reversed(value):
+            if history_sample_has_values(sample):
+                return sample
+    return {}
+
+
+def poll_timestamp_ns(timestamp_ns: int | None = None) -> int:
+    return timestamp_ns if timestamp_ns is not None else int(time.time() * 1_000_000_000)
+
+
 def line(measurement: str, tags: dict[str, Any], fields: dict[str, Any], timestamp_ns: int | None = None) -> str:
     if not fields:
         raise ValueError("At least one field is required")
-    tag_text = ",".join(f"{escape_tag(k)}={escape_tag(v)}" for k, v in sorted(tags.items()))
+    tag_text = ",".join(
+        f"{escape_tag(k)}={escape_tag(normalize_tag_value(v))}" for k, v in sorted(tags.items())
+    )
     field_text = ",".join(f"{escape_field_key(k)}={field_value(v)}" for k, v in sorted(fields.items()))
     prefix = escape_tag(measurement) + ("," + tag_text if tag_text else "")
     return f"{prefix} {field_text}" + (f" {timestamp_ns}" if timestamp_ns is not None else "")
@@ -260,8 +341,8 @@ def fetch_meraki(
     opener: Callable[..., Any] | None = None,
     sleeper: Callable[[float], None] | None = None,
 ) -> Any:
-    if not config.meraki_api_key or not config.org_id:
-        raise CollectorError("MERAKI_API_KEY and MERAKI_ORG_ID are required in real mode; create .env from .env.example")
+    if not config.meraki_api_key or not (config.org_id or config.org_ids):
+        raise CollectorError("MERAKI_API_KEY and MERAKI_ORG_ID or MERAKI_ORG_IDS are required in real mode; create .env from .env.example")
     headers = {"X-Cisco-Meraki-API-Key": config.meraki_api_key, "Accept": "application/json"}
     base_url = f"{config.meraki_base_url}{path}"
 
@@ -352,17 +433,56 @@ def mock_payloads() -> dict[str, Any]:
 
 
 def _device_tags(device: dict[str, Any], org_id: str, serial: str | None = None) -> dict[str, Any]:
-    serial = serial or device.get("serial", "unknown")
+    serial = serial or device.get("serial")
     return {
-        "organization_id": org_id or "mock-org",
-        "device_serial": serial,
-        "device_name": device.get("name", "unknown"),
-        "model": device.get("model", "unknown"),
-        "network_id": device.get("networkId", "unknown"),
+        "organization_id": normalize_tag_value(org_id, "mock-org"),
+        "device_serial": normalize_tag_value(serial),
+        "device_name": normalize_tag_value(device.get("name")),
+        "model": normalize_tag_value(device.get("model")),
+        "network_id": normalize_tag_value(device.get("networkId")),
     }
 
 
-def build_metrics(payloads: dict[str, Any], org_id: str, timestamp_ns: int | None = None, last_connected_round_seconds: int = 3600) -> list[str]:
+def _channel_band_has_values(band_sample: dict[str, Any]) -> bool:
+    for key in ("total", "wifi", "nonWifi"):
+        bucket = band_sample.get(key) or {}
+        if isinstance(bucket, dict) and bucket.get("percentage") is not None:
+            return True
+    return False
+
+
+def index_channel_utilization(channel_payload: Any) -> dict[str, dict[str, Any]]:
+    """Keep the latest complete channel-utilization sample for each serial and band."""
+    channel_samples = channel_payload.get("items", []) if isinstance(channel_payload, dict) else channel_payload
+    indexed: dict[str, dict[str, Any]] = {}
+    if not isinstance(channel_samples, list):
+        return indexed
+    for sample in channel_samples:
+        if not isinstance(sample, dict):
+            continue
+        serial = sample.get("serial", "")
+        end_ts = str(sample.get("endTs") or "")
+        for band_sample in sample.get("byBand", []) or []:
+            if not isinstance(band_sample, dict) or not _channel_band_has_values(band_sample):
+                continue
+            key = f"{serial}|{band_sample.get('band', 'unknown')}"
+            previous = indexed.get(key)
+            previous_end = str((previous or {}).get("_endTs") or "")
+            if previous is None or end_ts >= previous_end:
+                stored = dict(band_sample)
+                stored["_endTs"] = end_ts
+                indexed[key] = stored
+    return indexed
+
+
+def build_metrics(
+    payloads: dict[str, Any],
+    org_id: str,
+    timestamp_ns: int | None = None,
+    last_connected_round_seconds: int = 3600,
+    max_wireless_access_points: int = 100,
+) -> list[str]:
+    timestamp_ns = poll_timestamp_ns(timestamp_ns)
     devices = {d.get("serial", ""): d for d in payloads.get("devices", [])}
     result: list[str] = []
 
@@ -376,33 +496,41 @@ def build_metrics(payloads: dict[str, Any], org_id: str, timestamp_ns: int | Non
 
     for item in payloads.get("uplink_quality", []):
         device = devices.get(item.get("serial", ""), {})
-        for sample in item.get("timeSeries", [])[-1:]:
+        sample = latest_history(item.get("timeSeries", []))
+        if sample:
             tags = _device_tags(device, org_id, item.get("serial"))
-            tags.update({"uplink": item.get("uplink", "unknown"), "uplink_ip": item.get("ip", "unknown")})
+            tags.update({
+                "uplink": normalize_tag_value(item.get("uplink")),
+                "uplink_ip": normalize_tag_value(item.get("ip")),
+            })
             result.append(line("meraki_uplink_quality", tags, {
-                "loss_percent": float(sample.get("lossPercent", 0)),
-                "latency_ms": float(sample.get("latencyMs", 0)),
-            }, iso_to_ns(sample.get("ts"))))
+                "loss_percent": as_float(sample.get("lossPercent")),
+                "latency_ms": as_float(sample.get("latencyMs")),
+            }, iso_to_ns(sample.get("ts")) or timestamp_ns))
 
     for item in payloads.get("uplink_statuses", []):
         device = devices.get(item.get("serial", ""), {})
         for uplink in item.get("uplinks", []):
             status = str(uplink.get("status", "unknown")).lower()
             tags = _device_tags(device, org_id, item.get("serial"))
-            tags["uplink"] = uplink.get("interface", "unknown")
+            tags["uplink"] = normalize_tag_value(uplink.get("interface"))
             result.append(line("meraki_uplink_status", tags, {
                 "is_up": status in {"active", "ready"},
                 "status_code": {"failed": 0, "connecting": 1, "ready": 2, "active": 3, "not connected": -1}.get(status, -2),
             }, timestamp_ns))
 
     for network_id, stats in payloads.get("wireless_connection", {}).items():
-        tags = {"organization_id": org_id or "mock-org", "network_id": network_id}
+        tags = {
+            "organization_id": normalize_tag_value(org_id, "mock-org"),
+            "network_id": normalize_tag_value(network_id),
+        }
+        stats = stats or {}
         result.append(line("meraki_wireless_connection", tags, {
-            "assoc_failures": int(stats.get("assoc", 0)),
-            "auth_failures": int(stats.get("auth", 0)),
-            "dhcp_failures": int(stats.get("dhcp", 0)),
-            "dns_failures": int(stats.get("dns", 0)),
-            "success": int(stats.get("success", 0)),
+            "assoc_failures": as_int(stats.get("assoc")),
+            "auth_failures": as_int(stats.get("auth")),
+            "dhcp_failures": as_int(stats.get("dhcp")),
+            "dns_failures": as_int(stats.get("dns")),
+            "success": as_int(stats.get("success")),
         }, timestamp_ns))
 
     signal_by_mac = {}
@@ -410,12 +538,13 @@ def build_metrics(payloads: dict[str, Any], org_id: str, timestamp_ns: int | Non
     signal_payload = payloads.get("wireless_signal_quality", {})
     if isinstance(signal_payload, dict):
         for key, samples in signal_payload.items():
-            if isinstance(samples, list) and samples:
-                signal_by_key[key] = samples[-1]
+            sample = latest_history(samples)
+            if sample:
+                signal_by_key[key] = sample
     else:
         for item in signal_payload:
             client = item.get("client", {}) if isinstance(item, dict) else {}
-            mac = str(client.get("mac", "")).lower()
+            mac = str(client.get("mac") or "").lower()
             if mac:
                 signal_by_mac[mac] = item
 
@@ -426,64 +555,65 @@ def build_metrics(payloads: dict[str, Any], org_id: str, timestamp_ns: int | Non
     ap_items = ap_status_payload.get("items", []) if isinstance(ap_status_payload, dict) else ap_status_payload
     ap_devices = {d.get("serial", ""): d for d in payloads.get("devices", [])}
     ap_lan_ips = {s.get("serial", ""): s.get("lanIp") for s in payloads.get("statuses", []) if s.get("lanIp")}
-    channel_utilization = {}
-    channel_payload = payloads.get("wireless_channel_utilization", [])
-    channel_samples = channel_payload.get("items", []) if isinstance(channel_payload, dict) else channel_payload
-    for sample in channel_samples if isinstance(channel_samples, list) else []:
-        serial = sample.get("serial", "")
-        for band_sample in sample.get("byBand", []) or []:
-            channel_utilization[f"{serial}|{band_sample.get('band', 'unknown')}"] = band_sample
+    channel_utilization = index_channel_utilization(payloads.get("wireless_channel_utilization", []))
 
-    def latest_history(value: Any) -> dict[str, Any]:
-        if isinstance(value, list) and value:
-            return value[-1] if isinstance(value[-1], dict) else {}
-        if isinstance(value, dict):
-            return value
-        return {}
-
-    for ap in ap_items[:100]:
-        serial = ap.get("serial", "unknown")
-        device = ap_devices.get(serial, {})
+    for ap in ap_items[: max(0, max_wireless_access_points)]:
+        serial = normalize_tag_value(ap.get("serial"))
+        device = ap_devices.get(ap.get("serial", ""), {}) or ap_devices.get(serial, {})
         network = ap.get("network", {}) or {}
-        network_id = network.get("id") or device.get("networkId", "unknown")
-        ap_name = ap.get("name") or device.get("name", "unknown")
-        ap_ip = device.get("lanIp") or ap_lan_ips.get(serial, "unknown")
-        ap_mac = device.get("mac") or ap.get("mac") or "unknown"
-        count_sample = latest_history(payloads.get("wireless_client_counts", {}).get(serial, []))
-        endpoint_count = int(count_sample.get("clientCount", 0) or 0)
+        network_id = normalize_tag_value(network.get("id") or device.get("networkId"))
+        ap_name = normalize_tag_value(ap.get("name") or device.get("name"))
+        ap_ip = normalize_tag_value(device.get("lanIp") or ap_lan_ips.get(ap.get("serial", "")) or ap_lan_ips.get(serial))
+        ap_mac = normalize_tag_value(device.get("mac") or ap.get("mac"))
+        count_sample = latest_history(payloads.get("wireless_client_counts", {}).get(ap.get("serial", serial), []))
+        endpoint_count = as_int(count_sample.get("clientCount"))
+        ap_tags = {
+            "organization_id": normalize_tag_value(org_id, "mock-org"),
+            "network_id": network_id,
+            "device_serial": serial,
+            "device_name": ap_name,
+            "ap_ip": ap_ip,
+            "ap_mac": ap_mac,
+        }
+        # AP-level measurement: one point per AP so SUM(current_endpoint_count) is safe.
+        # meraki_wireless_access_point still repeats the AP-level count on every
+        # radio/SSID row so existing Kentik table panels keep showing a value.
+        result.append(line("meraki_wireless_ap", ap_tags, {
+            "current_endpoint_count": endpoint_count,
+        }, iso_to_ns(count_sample.get("endTs")) or timestamp_ns))
         bsses = ap.get("basicServiceSets", []) or []
         for bss in bsses:
             ssid_info = bss.get("ssid", {}) or {}
             radio = bss.get("radio", {}) or {}
             # Also accept the flatter shape returned by /devices/{serial}/wireless/status.
-            ssid = ssid_info.get("name") or bss.get("ssidName") or "unknown"
-            band = radio.get("band") or bss.get("band") or "unknown"
+            ssid = normalize_tag_value(ssid_info.get("name") or bss.get("ssidName"))
+            band = normalize_tag_value(radio.get("band") or bss.get("band"))
             channel = radio.get("channel")
             if isinstance(channel, dict):
                 channel = channel.get("value")
             if channel is None:
                 channel = bss.get("channel", 0)
             width = radio.get("channelWidth") or bss.get("channelWidth") or 0
-            usage = latest_history(payloads.get("wireless_usage", {}).get(f"{serial}|{band}", []))
-            utilization = channel_utilization.get(f"{serial}|{band}", {})
+            usage = latest_history(payloads.get("wireless_usage", {}).get(f"{ap.get('serial', serial)}|{band}", []) or payloads.get("wireless_usage", {}).get(f"{serial}|{band}", []))
+            utilization = channel_utilization.get(f"{ap.get('serial', serial)}|{band}", {}) or channel_utilization.get(f"{serial}|{band}", {})
             total_util = utilization.get("total", {}) or {}
             wifi_util = utilization.get("wifi", {}) or {}
             non_wifi_util = utilization.get("nonWifi", {}) or {}
             tags = {
-                "organization_id": org_id or "mock-org", "network_id": network_id,
-                "device_serial": serial, "device_name": ap_name, "ap_ip": ap_ip,
-                "ap_mac": ap_mac, "bssid": bss.get("bssid", "unknown"),
-                "ssid": ssid, "radio_type": band,
+                **ap_tags,
+                "bssid": normalize_tag_value(bss.get("bssid")),
+                "ssid": ssid,
+                "radio_type": band,
             }
             fields = {
-                "channel": int(channel or 0), "channel_width_mhz": int(width or 0),
+                "channel": as_int(channel), "channel_width_mhz": as_int(width),
                 "current_endpoint_count": endpoint_count,
-                "bandwidth_utilization_kbps": float(usage.get("totalKbps", 0) or 0),
-                "bandwidth_sent_kbps": float(usage.get("sentKbps", 0) or 0),
-                "bandwidth_received_kbps": float(usage.get("receivedKbps", 0) or 0),
-                "channel_utilization_percent": float(total_util.get("percentage", 0) or 0),
-                "wifi_channel_utilization_percent": float(wifi_util.get("percentage", 0) or 0),
-                "non_wifi_channel_utilization_percent": float(non_wifi_util.get("percentage", 0) or 0),
+                "bandwidth_utilization_kbps": as_float(usage.get("totalKbps")),
+                "bandwidth_sent_kbps": as_float(usage.get("sentKbps")),
+                "bandwidth_received_kbps": as_float(usage.get("receivedKbps")),
+                "channel_utilization_percent": as_float(total_util.get("percentage")),
+                "wifi_channel_utilization_percent": as_float(wifi_util.get("percentage")),
+                "non_wifi_channel_utilization_percent": as_float(non_wifi_util.get("percentage")),
             }
             sample_ts = usage.get("endTs") or count_sample.get("endTs")
             result.append(line("meraki_wireless_access_point", tags, fields, iso_to_ns(sample_ts) or timestamp_ns))
@@ -493,20 +623,22 @@ def build_metrics(payloads: dict[str, Any], org_id: str, timestamp_ns: int | Non
             connection_type = str(client.get("recentDeviceConnection", "")).lower()
             if connection_type and connection_type != "wireless" and not client.get("ssid"):
                 continue
-            mac = str(client.get("mac", "unknown"))
+            mac = normalize_tag_value(client.get("mac"))
             usage = client.get("usage", {}) or {}
-            name = client.get("description") or client.get("dhcpHostname") or client.get("user") or mac
+            name = normalize_tag_value(
+                client.get("description") or client.get("dhcpHostname") or client.get("user") or client.get("mac")
+            )
             tags = {
-                "organization_id": org_id or "mock-org",
-                "network_id": network_id,
+                "organization_id": normalize_tag_value(org_id, "mock-org"),
+                "network_id": normalize_tag_value(network_id),
                 "client_name": name,
-                "ip_address": client.get("ip") or "unknown",
-                "ip_address_v6": client.get("ip6") or client.get("ip6Local") or "unknown",
-                "ssid": client.get("ssid") or "unknown",
+                "ip_address": normalize_tag_value(client.get("ip")),
+                "ip_address_v6": normalize_tag_value(client.get("ip6") or client.get("ip6Local")),
+                "ssid": normalize_tag_value(client.get("ssid")),
                 "mac": mac,
             }
-            sent_kb = float(usage.get("sent", 0) or 0)
-            received_kb = float(usage.get("recv", 0) or 0)
+            sent_kb = as_float(usage.get("sent"))
+            received_kb = as_float(usage.get("recv"))
             fields = {
                 "connected": str(client.get("status", "")).lower() == "online",
                 "transmitted": sent_kb,
@@ -515,28 +647,29 @@ def build_metrics(payloads: dict[str, Any], org_id: str, timestamp_ns: int | Non
                 "received_mb": received_kb / 1024.0,
             }
             last_seen = parse_last_seen(client.get("lastSeen"))
-            client_timestamp = timestamp_ns
-            # A dimension (tag) so Kentik tables show it as readable text.
+            # Use the poll timestamp so clients last seen outside the dashboard
+            # window still appear; keep lastSeen in last_connected / connected_at.
             tags["last_connected"] = "unknown"
             if last_seen is not None:
-                client_timestamp = int(last_seen * 1_000_000_000)
                 connected = datetime.fromtimestamp(last_seen, tz=timezone.utc)
                 fields["connected_at"] = connected.isoformat().replace("+00:00", "Z")
                 tags["last_connected"] = format_last_connected(last_seen, last_connected_round_seconds)
-            signal = signal_by_key.get(f"{network_id}|{mac.lower()}") or signal_by_mac.get(mac.lower(), {})
+            lookup_network = str(network_id or "")
+            lookup_mac = str(client.get("mac") or mac).lower()
+            signal = signal_by_key.get(f"{lookup_network}|{lookup_mac}") or signal_by_mac.get(lookup_mac, {})
             if signal.get("rssi") is not None:
-                fields["signal_strength_dbm"] = float(signal["rssi"])
+                fields["signal_strength_dbm"] = as_float(signal["rssi"])
             if signal.get("snr") is not None:
-                fields["snr_db"] = float(signal["snr"])
-            rates = payloads.get("wireless_data_rates", {}).get(f"{network_id}|{mac.lower()}", [])
-            if isinstance(rates, list) and rates:
-                sample = rates[-1]
+                fields["snr_db"] = as_float(signal["snr"])
+            rates = payloads.get("wireless_data_rates", {}).get(f"{lookup_network}|{lookup_mac}", [])
+            sample = latest_history(rates)
+            if sample:
                 if sample.get("averageKbps") is not None:
-                    fields["data_rate_kbps"] = float(sample["averageKbps"])
-                    fields["data_rate_bps"] = float(sample["averageKbps"]) * 1000.0
+                    fields["data_rate_kbps"] = as_float(sample["averageKbps"])
+                    fields["data_rate_bps"] = as_float(sample["averageKbps"]) * 1000.0
                 if sample.get("downloadKbps") is not None or sample.get("uploadKbps") is not None:
-                    fields["throughput_kbps"] = float(sample.get("downloadKbps", 0) or 0) + float(sample.get("uploadKbps", 0) or 0)
-            result.append(line("meraki_wireless_client", tags, fields, client_timestamp))
+                    fields["throughput_kbps"] = as_float(sample.get("downloadKbps")) + as_float(sample.get("uploadKbps"))
+            result.append(line("meraki_wireless_client", tags, fields, timestamp_ns))
 
     return result
 
@@ -584,97 +717,122 @@ def optional_fetch(config: Config, path: str, query: dict[str, Any] | None = Non
         return []
 
 
-def collect_once(config: Config, mode: str, dry_run: bool = False) -> list[str]:
-    if mode == "mock":
-        payloads = mock_payloads()
-    else:
-        devices = fetch_meraki(config, f"/organizations/{config.org_id}/devices")
-        payloads = {
-            "devices": devices,
-            "statuses": fetch_meraki(config, f"/organizations/{config.org_id}/devices/statuses"),
-            "uplink_quality": optional_fetch(config, f"/organizations/{config.org_id}/devices/uplinksLossAndLatency", {"timespan": 300}),
-            "uplink_statuses": optional_fetch(config, f"/organizations/{config.org_id}/uplinks/statuses"),
-            "wireless_connection": {},
-            "wireless_clients": {},
-            "wireless_signal_quality": {},
-            "wireless_data_rates": {},
-            "wireless_ap_statuses": [],
-            "wireless_client_counts": {},
-            "wireless_usage": {},
-            "wireless_channel_utilization": [],
-        }
-        ap_statuses = optional_fetch(
-            config, f"/organizations/{config.org_id}/wireless/ssids/statuses/byDevice"
-        )
-        payloads["wireless_ap_statuses"] = ap_statuses
-        channel_utilization = optional_fetch(
-            config, f"/organizations/{config.org_id}/wireless/devices/channelUtilization/history/byDevice/byInterval",
-            {"timespan": 3600, "resolution": 300},
-        )
-        if isinstance(channel_utilization, (list, dict)):
-            payloads["wireless_channel_utilization"] = channel_utilization
+def fetch_org_payloads(config: Config) -> dict[str, Any]:
+    """Fetch Meraki payloads for the organization currently set on config.org_id."""
+    devices = fetch_meraki(config, f"/organizations/{config.org_id}/devices")
+    payloads: dict[str, Any] = {
+        "devices": devices,
+        "statuses": fetch_meraki(config, f"/organizations/{config.org_id}/devices/statuses"),
+        "uplink_quality": optional_fetch(config, f"/organizations/{config.org_id}/devices/uplinksLossAndLatency", {"timespan": 300}),
+        "uplink_statuses": optional_fetch(config, f"/organizations/{config.org_id}/uplinks/statuses"),
+        "wireless_connection": {},
+        "wireless_clients": {},
+        "wireless_signal_quality": {},
+        "wireless_data_rates": {},
+        "wireless_ap_statuses": [],
+        "wireless_client_counts": {},
+        "wireless_usage": {},
+        "wireless_channel_utilization": [],
+    }
+    ap_statuses = optional_fetch(
+        config, f"/organizations/{config.org_id}/wireless/ssids/statuses/byDevice"
+    )
+    payloads["wireless_ap_statuses"] = ap_statuses
+    # Dashboard API v1 documents interval (not resolution) for this byInterval endpoint.
+    channel_utilization = optional_fetch(
+        config, f"/organizations/{config.org_id}/wireless/devices/channelUtilization/history/byDevice/byInterval",
+        {"timespan": 3600, "interval": 300},
+    )
+    if isinstance(channel_utilization, (list, dict)):
+        payloads["wireless_channel_utilization"] = channel_utilization
 
-        wireless_networks = {
-            d.get("networkId") for d in devices
-            if d.get("networkId") and (d.get("productType") == "wireless" or str(d.get("model", "")).startswith("MR"))
+    wireless_networks = {
+        d.get("networkId") for d in devices
+        if d.get("networkId") and (d.get("productType") == "wireless" or str(d.get("model") or "").startswith("MR"))
+    }
+    ap_items = ap_statuses.get("items", []) if isinstance(ap_statuses, dict) else (ap_statuses if isinstance(ap_statuses, list) else [])
+    for ap in ap_items[:config.max_wireless_access_points]:
+        serial = ap.get("serial")
+        network_id = (ap.get("network", {}) or {}).get("id")
+        if not serial or not network_id:
+            continue
+        counts = optional_fetch(
+            config, f"/networks/{network_id}/wireless/clientCountHistory",
+            {"timespan": 3600, "resolution": 300, "deviceSerial": serial},
+        )
+        if isinstance(counts, list):
+            payloads["wireless_client_counts"][serial] = counts
+        bands = {
+            (bss.get("radio", {}) or {}).get("band") or bss.get("band")
+            for bss in (ap.get("basicServiceSets", []) or [])
         }
-        ap_items = ap_statuses.get("items", []) if isinstance(ap_statuses, dict) else (ap_statuses if isinstance(ap_statuses, list) else [])
-        for ap in ap_items[:config.max_wireless_access_points]:
-            serial = ap.get("serial")
-            network_id = (ap.get("network", {}) or {}).get("id")
-            if not serial or not network_id:
-                continue
-            counts = optional_fetch(
-                config, f"/networks/{network_id}/wireless/clientCountHistory",
-                {"timespan": 3600, "resolution": 300, "deviceSerial": serial},
+        for band in sorted(b for b in bands if b):
+            usage = optional_fetch(
+                config, f"/networks/{network_id}/wireless/usageHistory",
+                {"timespan": 3600, "resolution": 300, "deviceSerial": serial, "band": band},
             )
-            if isinstance(counts, list):
-                payloads["wireless_client_counts"][serial] = counts
-            bands = {
-                (bss.get("radio", {}) or {}).get("band") or bss.get("band")
-                for bss in (ap.get("basicServiceSets", []) or [])
-            }
-            for band in sorted(b for b in bands if b):
-                usage = optional_fetch(
-                    config, f"/networks/{network_id}/wireless/usageHistory",
-                    {"timespan": 3600, "resolution": 300, "deviceSerial": serial, "band": band},
+            if isinstance(usage, list):
+                payloads["wireless_usage"][f"{serial}|{band}"] = usage
+
+    for network_id in wireless_networks:
+        stats = optional_fetch(config, f"/networks/{network_id}/wireless/connectionStats", {"timespan": 300})
+        if isinstance(stats, dict):
+            payloads["wireless_connection"][network_id] = stats
+
+        clients = optional_fetch(config, f"/networks/{network_id}/clients", {"timespan": config.client_timespan_seconds})
+        if isinstance(clients, list):
+            wireless_clients = [
+                client for client in clients
+                if str(client.get("recentDeviceConnection", "")).lower() == "wireless" or client.get("ssid")
+            ]
+            payloads["wireless_clients"][network_id] = wireless_clients
+            for client in wireless_clients[:config.max_wireless_clients]:
+                mac = str(client.get("mac") or "").lower()
+                client_id = client.get("id") or client.get("mac")
+                if not mac or not client_id:
+                    continue
+                signal = optional_fetch(
+                    config,
+                    f"/networks/{network_id}/wireless/signalQualityHistory",
+                    {"timespan": 3600, "clientId": client_id, "resolution": 300},
                 )
-                if isinstance(usage, list):
-                    payloads["wireless_usage"][f"{serial}|{band}"] = usage
+                if isinstance(signal, list):
+                    payloads["wireless_signal_quality"][f"{network_id}|{mac}"] = signal
+                rates = optional_fetch(
+                    config,
+                    f"/networks/{network_id}/wireless/dataRateHistory",
+                    {"timespan": 3600, "clientId": client_id, "resolution": 300},
+                )
+                if isinstance(rates, list):
+                    payloads["wireless_data_rates"][f"{network_id}|{mac}"] = rates
+    return payloads
 
-        for network_id in wireless_networks:
-            stats = optional_fetch(config, f"/networks/{network_id}/wireless/connectionStats", {"timespan": 300})
-            if isinstance(stats, dict):
-                payloads["wireless_connection"][network_id] = stats
 
-            clients = optional_fetch(config, f"/networks/{network_id}/clients", {"timespan": config.client_timespan_seconds})
-            if isinstance(clients, list):
-                wireless_clients = [
-                    client for client in clients
-                    if str(client.get("recentDeviceConnection", "")).lower() == "wireless" or client.get("ssid")
-                ]
-                payloads["wireless_clients"][network_id] = wireless_clients
-                for client in wireless_clients[:config.max_wireless_clients]:
-                    mac = str(client.get("mac", "")).lower()
-                    client_id = client.get("id") or client.get("mac")
-                    if not mac or not client_id:
-                        continue
-                    signal = optional_fetch(
-                        config,
-                        f"/networks/{network_id}/wireless/signalQualityHistory",
-                        {"timespan": 3600, "clientId": client_id, "resolution": 300},
-                    )
-                    if isinstance(signal, list):
-                        payloads["wireless_signal_quality"][f"{network_id}|{mac}"] = signal
-                    rates = optional_fetch(
-                        config,
-                        f"/networks/{network_id}/wireless/dataRateHistory",
-                        {"timespan": 3600, "clientId": client_id, "resolution": 300},
-                    )
-                    if isinstance(rates, list):
-                        payloads["wireless_data_rates"][f"{network_id}|{mac}"] = rates
-
-    metrics = build_metrics(payloads, config.org_id, last_connected_round_seconds=config.last_connected_round_seconds)
+def collect_once(config: Config, mode: str, dry_run: bool = False) -> list[str]:
+    timestamp_ns = poll_timestamp_ns()
+    metrics: list[str] = []
+    if mode == "mock":
+        metrics = build_metrics(
+            mock_payloads(),
+            config.org_id,
+            timestamp_ns,
+            last_connected_round_seconds=config.last_connected_round_seconds,
+            max_wireless_access_points=config.max_wireless_access_points,
+        )
+    else:
+        org_ids = list(config.org_ids) or ([config.org_id] if config.org_id else [])
+        if not org_ids:
+            raise CollectorError("MERAKI_API_KEY and MERAKI_ORG_ID or MERAKI_ORG_IDS are required in real mode; create .env from .env.example")
+        for org_id in org_ids:
+            org_config = replace(config, org_id=org_id, org_ids=[org_id])
+            payloads = fetch_org_payloads(org_config)
+            metrics.extend(build_metrics(
+                payloads,
+                org_id,
+                timestamp_ns,
+                last_connected_round_seconds=config.last_connected_round_seconds,
+                max_wireless_access_points=config.max_wireless_access_points,
+            ))
     body = "\n".join(metrics) + "\n"
     if dry_run or mode == "mock":
         print(body, end="")
